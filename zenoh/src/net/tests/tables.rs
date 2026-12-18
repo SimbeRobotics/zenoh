@@ -1183,6 +1183,7 @@ fn control_declaration_mapping_uses_owned_scope_or_literal() {
     );
     unregister_expr(&gateway.gateway.tables, &mut state, 10);
     assert_eq!(Resource::decl_key(&prefix, &mut state), expected);
+}
 
 #[test]
 fn routed_data_and_queries_do_not_borrow_receiver_owned_mappings() {
