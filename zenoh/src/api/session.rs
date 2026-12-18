@@ -162,7 +162,7 @@ impl fmt::Debug for LinkEventsListenerState {
 
 pub(crate) struct SessionState {
     pub(crate) primitives: Option<Arc<dyn Primitives>>, // @TODO replace with MaybeUninit ??
-    pub(crate) expr_id_counter: AtomicExprId,           // @TODO: manage rollover and uniqueness
+    pub(crate) expr_id_counter: AtomicExprId, // wraps; next_free_expr_id skips 0 and live ids
     pub(crate) qid_counter: AtomicRequestId,
     pub(crate) local_resources: IntHashMap<ExprId, LocalResource>,
     pub(crate) remote_resources: IntHashMap<ExprId, Resource>,
@@ -241,6 +241,15 @@ impl SpannedPrimitives {
 }
 
 impl SessionState {
+    /// Next prefix id that is neither 0 (NO_RESOURCE) nor still declared, or `None` when all 65535 are in use.
+    /// The counter wraps after 65535 declarations; without the skip a wrapped id would remap a live prefix (#2860).
+    pub(crate) fn next_free_expr_id(&self) -> Option<ExprId> {
+        (0..=ExprId::MAX).find_map(|_| {
+            let id = self.expr_id_counter.fetch_add(1, Ordering::SeqCst);
+            (id != 0 && !self.local_resources.contains_key(&id)).then_some(id)
+        })
+    }
+
     #[inline]
     pub(crate) fn primitives(&self) -> ZResult<SpannedPrimitives> {
         let primitives = self
@@ -1508,7 +1517,9 @@ impl Session {
                 }
                 Some(_) => Ok(None),
                 None => {
-                    let expr_id = state.expr_id_counter.fetch_add(1, Ordering::SeqCst);
+                    let Some(expr_id) = state.next_free_expr_id() else {
+                        return Ok(None);
+                    };
                     let mut res = Resource::new(Box::from(prefix));
                     if let Resource::Node(res_node) = &mut res {
                         for kind in [
@@ -3898,5 +3909,74 @@ mod routed_mapping_lifetime_tests {
             (true, true),
             "in-flight messages used a key expression already retired by their receiver"
         );
+    }
+}
+
+#[cfg(test)]
+mod prefix_id_wrap_tests {
+    use std::time::Duration;
+
+    use crate::Wait;
+
+    fn config(mode: &str, listen: Option<&str>, connect: Option<&str>) -> crate::Config {
+        let mut config = crate::Config::default();
+        config.set_mode(Some(mode.parse().unwrap())).unwrap();
+        config.scouting.multicast.set_enabled(Some(false)).unwrap();
+        config.scouting.gossip.set_enabled(Some(false)).unwrap();
+        config
+            .listen
+            .endpoints
+            .set(listen.map(|e| vec![e.parse().unwrap()]).unwrap_or_default())
+            .unwrap();
+        config
+            .connect
+            .endpoints
+            .set(
+                connect
+                    .map(|e| vec![e.parse().unwrap()])
+                    .unwrap_or_default(),
+            )
+            .unwrap();
+        config
+    }
+
+    // eclipse-zenoh/zenoh#2860: after 65535 prefix declarations the session's u16 id counter wrapped onto the ids of
+    // live prefixes, so the oldest subscriber went silent and a new one received its samples under the new key.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prefix_ids_skip_live_ones_after_the_counter_wraps() {
+        let endpoint = "tcp/127.0.0.1:17861";
+        let _router = crate::open(config("router", Some(endpoint), None))
+            .await
+            .unwrap();
+        let session = crate::open(config("client", None, Some(endpoint)))
+            .await
+            .unwrap();
+        let publisher = crate::open(config("client", None, Some(endpoint)))
+            .await
+            .unwrap();
+
+        let victim = session.declare_subscriber("wrap/victim").wait().unwrap();
+        for _ in 0..65534 {
+            drop(session.declare_subscriber("wrap/churn").wait().unwrap());
+        }
+        let zero = session.declare_subscriber("wrap/zero").wait().unwrap();
+        let probe = session.declare_subscriber("wrap/probe").wait().unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        for key in ["wrap/victim", "wrap/zero", "wrap/probe"] {
+            publisher.put(key, key).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        for (subscriber, key) in [
+            (&victim, "wrap/victim"),
+            (&zero, "wrap/zero"),
+            (&probe, "wrap/probe"),
+        ] {
+            let samples: Vec<_> = subscriber.drain().collect();
+            assert_eq!(samples.len(), 1, "{key} got {} samples", samples.len());
+            assert_eq!(samples[0].key_expr().as_str(), key);
+            assert_eq!(samples[0].payload().try_to_string().unwrap(), key);
+        }
     }
 }
